@@ -20,6 +20,7 @@
 #   ./find-unmanaged-operators.sh > report.csv
 #   DEBUG=1 ./find-unmanaged-operators.sh         # also print intermediate file locations
 #   INCLUDE_PLATFORM=1 ./find-unmanaged-operators.sh  # include openshift-*/kube-* platform workloads
+#   INCLUDE_HUB=1 ./find-unmanaged-operators.sh       # include ACM/OCM hub-managed agents and addons
 #
 set -euo pipefail
 
@@ -63,7 +64,7 @@ group_is_olm() {
 
 # CRDs not owned by OLM, with platform/built-in groups filtered out.
 comm -23 "$WORK/all-crds.txt" "$WORK/olm-crds.txt" \
-  | grep -Ev '\.(k8s\.io|openshift\.io|cncf\.io|tekton\.dev|knative\.dev|coreos\.com)$' \
+  | grep -Ev '\.(k8s\.io|openshift\.io|cncf\.io|tekton\.dev|knative\.dev|coreos\.com|open-cluster-management\.io)$' \
   | grep -Ev '\.(config|operator|machine|machineconfiguration|network|console|samples|imageregistry|authorization|security|quota|template|route|build|apps|project|user|oauth|monitoring|whereabouts|metal3)\.openshift\.io$' \
   > "$WORK/nonolm-crds-raw.txt" || true
 
@@ -110,10 +111,16 @@ awk -F'\t' 'FILENAME==ARGV[1] { seen[$0]=1; next } !($2 in seen) { print $1"\t"$
 oc get deploy,sts -A -o json > "$WORK/workloads.json"
 
 # Candidate workloads: not owned by a CSV, operator-ish name OR has leader-election arg.
-# The 4th column flags OpenShift platform workloads: anything in an
-# openshift-*/kube-* namespace, or carrying an include.release.openshift.io/*
-# annotation (the CVO's ownership marker) — these are cluster-managed, not
-# unmanaged, and are skipped unless INCLUDE_PLATFORM=1.
+# The 4th column classifies each candidate:
+#   platform - openshift-*/kube-* namespace, or an include.release.openshift.io/*
+#              annotation (the CVO's ownership marker); skipped unless
+#              INCLUDE_PLATFORM=1
+#   hub      - ACM/Open Cluster Management agents and addons: pushed to the
+#              cluster by an ACM hub via ManifestWork (klusterlet, policy
+#              controllers, etc.); detected by open-cluster-management*/
+#              multicluster-engine namespaces or AppliedManifestWork
+#              ownership; skipped unless INCLUDE_HUB=1
+#   user     - everything else: reported
 jq -r '
   .items[]
   | select(
@@ -127,19 +134,22 @@ jq -r '
   | [.metadata.namespace, .kind, .metadata.name,
      (if ( (.metadata.namespace | test("^(openshift|kube)(-|$)"))
            or ((.metadata.annotations // {}) | keys | any(startswith("include.release.openshift.io/"))) )
-      then "platform" else "user" end)]
+      then "platform"
+      elif ( (.metadata.namespace | test("^(open-cluster-management|multicluster-engine)(-|$)"))
+             or ([.metadata.ownerReferences[]?.apiVersion // ""] | any(startswith("work.open-cluster-management.io"))) )
+      then "hub" else "user" end)]
   | @tsv
 ' "$WORK/workloads.json" > "$WORK/all-candidates.tsv"
 
-: > "$WORK/platform-skipped.tsv"
-if [[ "${INCLUDE_PLATFORM:-0}" == "1" ]]; then
-  cut -f1-3 "$WORK/all-candidates.tsv" > "$WORK/candidates.tsv"
-else
-  awk -F'\t' -v cand="$WORK/candidates.tsv" -v plat="$WORK/platform-skipped.tsv" '
-    { line=$1"\t"$2"\t"$3; print line > ($4=="platform" ? plat : cand) }
-  ' "$WORK/all-candidates.tsv"
-  : >> "$WORK/candidates.tsv"   # ensure the file exists even with zero user candidates
-fi
+: > "$WORK/candidates.tsv"; : > "$WORK/platform-skipped.tsv"; : > "$WORK/hub-skipped.tsv"
+awk -F'\t' \
+  -v cand="$WORK/candidates.tsv" -v plat="$WORK/platform-skipped.tsv" -v hub="$WORK/hub-skipped.tsv" \
+  -v incp="${INCLUDE_PLATFORM:-0}" -v inch="${INCLUDE_HUB:-0}" '
+  { line=$1"\t"$2"\t"$3
+    if      ($4=="platform" && incp != 1) print line > plat
+    else if ($4=="hub"      && inch != 1) print line > hub
+    else                                  print line > cand }
+' "$WORK/all-candidates.tsv"
 
 ############################################
 # 4. For each candidate, gather install metadata + suspected CRDs it manages
@@ -205,7 +215,7 @@ while IFS=$'\t' read -r ns kind name; do
   # OLM-installed operator (e.g. trident-controller deployed by the Trident
   # operator, whose RBAC covers only trident.netapp.io).
   custom_groups=$(grep -E '\.' <<<"$groups_from_rbac" \
-    | grep -Ev '(^|\.)(k8s\.io|openshift\.io|cncf\.io|tekton\.dev|knative\.dev|coreos\.com)$' \
+    | grep -Ev '(^|\.)(k8s\.io|openshift\.io|cncf\.io|tekton\.dev|knative\.dev|coreos\.com|open-cluster-management\.io)$' \
     | grep -v '^\*$' || true)
   if [[ -n "$custom_groups" ]]; then
     all_olm=1
@@ -243,6 +253,9 @@ done < "$WORK/candidates.tsv"
   echo "Candidate workloads:                 $(wc -l < "$WORK/candidates.tsv")"
   if [[ -s "$WORK/platform-skipped.tsv" ]]; then
     echo "Platform workloads skipped:          $(wc -l < "$WORK/platform-skipped.tsv")  (openshift-*/kube-* or CVO-managed; INCLUDE_PLATFORM=1 to include)"
+  fi
+  if [[ -s "$WORK/hub-skipped.tsv" ]]; then
+    echo "ACM hub-managed workloads skipped:   $(wc -l < "$WORK/hub-skipped.tsv")  (OCM agents/addons; INCLUDE_HUB=1 to include)"
   fi
   if [[ -s "$WORK/olm-operands.tsv" ]]; then
     echo ""

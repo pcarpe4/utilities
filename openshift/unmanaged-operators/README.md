@@ -13,6 +13,12 @@ install`, `oc apply` of upstream manifests, Argo CD, Flux — leave none of
 that, so they're invisible to the OperatorHub/OLM views in the console.
 This folder finds them.
 
+The intended audience is a platform team inventorying what **app teams**
+have installed outside the sanctioned operator onboarding process.
+Everything the platform itself manages is therefore excluded by default:
+OLM/OperatorHub installs and their operands, OpenShift's own CVO-managed
+operators, and ACM/Open Cluster Management agents pushed from a hub.
+
 ## What it detects
 
 `find-unmanaged-operators.sh` reports two distinct categories:
@@ -49,6 +55,16 @@ This folder finds them.
   `include.release.openshift.io/*` annotation (the CVO's ownership marker),
   are skipped and counted in the summary. Set `INCLUDE_PLATFORM=1` to
   include them.
+- **ACM hub exclusion**: on clusters managed by Red Hat Advanced Cluster
+  Management (upstream: Open Cluster Management), the hub pushes a
+  klusterlet agent and per-addon controllers (policy, application, search,
+  observability) to the cluster via `ManifestWork` — not via OLM. Workloads
+  in `open-cluster-management*`/`multicluster-engine` namespaces, or
+  owner-referenced by an `AppliedManifestWork` (the work agent's ownership
+  marker, which also catches hub-pushed workloads in app namespaces), are
+  skipped and counted in the summary. Set `INCLUDE_HUB=1` to include them.
+  OCM's own CRDs (`*.open-cluster-management.io`) are likewise filtered
+  from the CRD inventory.
 - **Install-method guess**: Helm labels/annotations
   (`app.kubernetes.io/managed-by: Helm`, `meta.helm.sh/release-name`), Flux
   kustomize labels, and Argo CD instance labels.
@@ -80,6 +96,7 @@ This folder finds them.
 ./find-unmanaged-operators.sh > report.csv   # capture just the CSV
 DEBUG=1 ./find-unmanaged-operators.sh        # also print the intermediate workdir
 INCLUDE_PLATFORM=1 ./find-unmanaged-operators.sh  # include openshift-*/kube-* platform workloads
+INCLUDE_HUB=1 ./find-unmanaged-operators.sh       # include ACM/OCM hub-managed agents and addons
 ```
 
 ### Output columns (stdout CSV)
