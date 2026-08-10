@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
-# find-non-olm-operators.sh
-# Discover operator-like workloads on an OpenShift cluster that are NOT managed by OLM.
+# find-unmanaged-operators.sh
+# Discover operators on an OpenShift cluster that were NOT installed via
+# OperatorHub and are NOT managed by OLM.
 #
-# Output: CSV to stdout with columns:
-#   namespace,workload,kind,install_method,helm_release,suspected_crds
+# Two things are reported:
+#   1. Operator-like workloads (Deployments/StatefulSets) with no OLM
+#      ownership at all — CSV output to stdout with columns:
+#        namespace,workload,kind,install_method,helm_release,suspected_crds
+#   2. CSVs that have no corresponding Subscription — these ARE managed by
+#      OLM but were applied directly (e.g. `oc apply` of a CSV bundle)
+#      rather than installed through OperatorHub. Listed in the stderr
+#      summary.
 #
-# Requires: oc (logged in with cluster-read), jq. Optional: helm (for release lookup).
+# Requires: oc (logged in with cluster-read), jq. Optional: helm (for
+# release cross-referencing).
 #
 # Usage:
-#   ./find-non-olm-operators.sh                 # report to stdout
-#   ./find-non-olm-operators.sh > report.csv
-#   DEBUG=1 ./find-non-olm-operators.sh         # also print intermediate files locations
+#   ./find-unmanaged-operators.sh                 # report to stdout
+#   ./find-unmanaged-operators.sh > report.csv
+#   DEBUG=1 ./find-unmanaged-operators.sh         # also print intermediate file locations
 #
 set -euo pipefail
 
@@ -40,7 +48,31 @@ comm -23 "$WORK/all-crds.txt" "$WORK/olm-crds.txt" \
   > "$WORK/nonolm-crds.txt" || true
 
 ############################################
-# 2. Map each non-OLM CRD -> controller deployment
+# 2. CSVs with no Subscription
+#    A Subscription is what OperatorHub creates; a CSV without one was
+#    applied to the cluster some other way.
+############################################
+oc get subscription.operators.coreos.com -A -o json > "$WORK/subs.json" 2>/dev/null \
+  || echo '{"items":[]}' > "$WORK/subs.json"
+
+jq -r '.items[] | (.status.installedCSV // .status.currentCSV // "")' "$WORK/subs.json" \
+  | grep -v '^$' | sort -u > "$WORK/subscribed-csvs.txt" || true
+
+# Copied CSVs (label olm.copiedFrom) mirror a CSV from another namespace;
+# only the originals matter here.
+jq -r '
+  .items[]
+  | select((.metadata.labels["olm.copiedFrom"] // "") == "")
+  | [.metadata.namespace, .metadata.name] | @tsv
+' "$WORK/csvs.json" | sort -u > "$WORK/original-csvs.tsv"
+
+# FILENAME guard instead of NR==FNR: the subscribed list can be empty.
+awk -F'\t' 'FILENAME==ARGV[1] { seen[$0]=1; next } !($2 in seen) { print $1"\t"$2 }' \
+  "$WORK/subscribed-csvs.txt" "$WORK/original-csvs.tsv" \
+  > "$WORK/csvs-without-subscription.tsv" || true
+
+############################################
+# 3. Map each non-OLM CRD -> controller deployment
 #    Heuristic: find Deployments/StatefulSets whose pods have RBAC or args referencing
 #    the CRD's group, AND that are NOT owned by a ClusterServiceVersion.
 ############################################
@@ -61,7 +93,7 @@ jq -r '
 ' "$WORK/workloads.json" > "$WORK/candidates.tsv"
 
 ############################################
-# 3. For each candidate, gather install metadata + suspected CRDs it manages
+# 4. For each candidate, gather install metadata + suspected CRDs it manages
 ############################################
 echo "namespace,workload,kind,install_method,helm_release,suspected_crds"
 
@@ -118,13 +150,21 @@ while IFS=$'\t' read -r ns kind name; do
 done < "$WORK/candidates.tsv"
 
 ############################################
-# 4. Footer summary to stderr
+# 5. Footer summary to stderr
 ############################################
 {
   echo ""
   echo "== summary =="
   echo "Non-OLM CRDs detected: $(wc -l < "$WORK/nonolm-crds.txt")"
   echo "Candidate workloads:   $(wc -l < "$WORK/candidates.tsv")"
+  if [[ -s "$WORK/csvs-without-subscription.tsv" ]]; then
+    echo ""
+    echo "== CSVs without a Subscription (OLM-managed, but NOT installed via OperatorHub) =="
+    printf '%-40s %s\n' "NAMESPACE" "CSV"
+    while IFS=$'\t' read -r ns csv; do
+      printf '%-40s %s\n' "$ns" "$csv"
+    done < "$WORK/csvs-without-subscription.tsv"
+  fi
   if [[ "$HAVE_HELM" == "1" ]]; then
     echo ""
     echo "== helm releases (cross-reference) =="
