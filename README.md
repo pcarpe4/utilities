@@ -7,9 +7,25 @@ General-purpose scripts and functions, organized into subfolders by use case.
 | Folder | Purpose |
 |---|---|
 | `openshift/` | Scripts for working with OpenShift clusters (`oc`) |
+| `openshift/multi-oc/` | Run a single `oc` command against multiple clusters |
 | `openshift/unmanaged-operators/` | Find operators not installed via OperatorHub / not managed by OLM |
 
 ## Scripts
+
+### openshift/multi-oc/
+
+Runs a single `oc` command against multiple OpenShift clusters defined in an
+input file, with optional parallelism, per-cluster output files, and
+token or username/password auth. Credentials are prompted interactively
+(hidden, fed to `oc login` over stdin) so they never land in shell history,
+`ps` output, or on disk. See `openshift/multi-oc/README.md` for details.
+
+```bash
+cd openshift/multi-oc
+cp clusters.conf.example clusters.conf   # then edit with your clusters
+./bin/multi-oc -f clusters.conf -- get nodes
+./bin/multi-oc -f clusters.conf -c prod,dr -p 4 -- get clusteroperators
+```
 
 ### openshift/unmanaged-operators/find-unmanaged-operators.sh
 
