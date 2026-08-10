@@ -19,6 +19,7 @@
 #   ./find-unmanaged-operators.sh                 # report to stdout
 #   ./find-unmanaged-operators.sh > report.csv
 #   DEBUG=1 ./find-unmanaged-operators.sh         # also print intermediate file locations
+#   INCLUDE_PLATFORM=1 ./find-unmanaged-operators.sh  # include openshift-*/kube-* platform workloads
 #
 set -euo pipefail
 
@@ -62,7 +63,7 @@ group_is_olm() {
 
 # CRDs not owned by OLM, with platform/built-in groups filtered out.
 comm -23 "$WORK/all-crds.txt" "$WORK/olm-crds.txt" \
-  | grep -Ev '\.(k8s\.io|openshift\.io|cncf\.io|tekton\.dev|knative\.dev)$' \
+  | grep -Ev '\.(k8s\.io|openshift\.io|cncf\.io|tekton\.dev|knative\.dev|coreos\.com)$' \
   | grep -Ev '\.(config|operator|machine|machineconfiguration|network|console|samples|imageregistry|authorization|security|quota|template|route|build|apps|project|user|oauth|monitoring|whereabouts|metal3)\.openshift\.io$' \
   > "$WORK/nonolm-crds-raw.txt" || true
 
@@ -109,6 +110,10 @@ awk -F'\t' 'FILENAME==ARGV[1] { seen[$0]=1; next } !($2 in seen) { print $1"\t"$
 oc get deploy,sts -A -o json > "$WORK/workloads.json"
 
 # Candidate workloads: not owned by a CSV, operator-ish name OR has leader-election arg.
+# The 4th column flags OpenShift platform workloads: anything in an
+# openshift-*/kube-* namespace, or carrying an include.release.openshift.io/*
+# annotation (the CVO's ownership marker) — these are cluster-managed, not
+# unmanaged, and are skipped unless INCLUDE_PLATFORM=1.
 jq -r '
   .items[]
   | select(
@@ -119,8 +124,22 @@ jq -r '
       (.metadata.name | test("operator|controller|manager"; "i"))
       or ( [.spec.template.spec.containers[].args[]?] | tostring | test("leader-elect|--metrics-bind|--health-probe"))
     )
-  | [.metadata.namespace, .kind, .metadata.name] | @tsv
-' "$WORK/workloads.json" > "$WORK/candidates.tsv"
+  | [.metadata.namespace, .kind, .metadata.name,
+     (if ( (.metadata.namespace | test("^(openshift|kube)(-|$)"))
+           or ((.metadata.annotations // {}) | keys | any(startswith("include.release.openshift.io/"))) )
+      then "platform" else "user" end)]
+  | @tsv
+' "$WORK/workloads.json" > "$WORK/all-candidates.tsv"
+
+: > "$WORK/platform-skipped.tsv"
+if [[ "${INCLUDE_PLATFORM:-0}" == "1" ]]; then
+  cut -f1-3 "$WORK/all-candidates.tsv" > "$WORK/candidates.tsv"
+else
+  awk -F'\t' -v cand="$WORK/candidates.tsv" -v plat="$WORK/platform-skipped.tsv" '
+    { line=$1"\t"$2"\t"$3; print line > ($4=="platform" ? plat : cand) }
+  ' "$WORK/all-candidates.tsv"
+  : >> "$WORK/candidates.tsv"   # ensure the file exists even with zero user candidates
+fi
 
 ############################################
 # 4. For each candidate, gather install metadata + suspected CRDs it manages
@@ -222,6 +241,9 @@ done < "$WORK/candidates.tsv"
   echo "Non-OLM CRDs detected:               $(wc -l < "$WORK/nonolm-crds.txt")"
   echo "CRDs in OLM operator groups (skipped): $(wc -l < "$WORK/olm-sibling-crds.txt")"
   echo "Candidate workloads:                 $(wc -l < "$WORK/candidates.tsv")"
+  if [[ -s "$WORK/platform-skipped.tsv" ]]; then
+    echo "Platform workloads skipped:          $(wc -l < "$WORK/platform-skipped.tsv")  (openshift-*/kube-* or CVO-managed; INCLUDE_PLATFORM=1 to include)"
+  fi
   if [[ -s "$WORK/olm-operands.tsv" ]]; then
     echo ""
     echo "== skipped: operands of OLM-managed operators =="

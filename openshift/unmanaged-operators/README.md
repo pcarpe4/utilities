@@ -42,6 +42,13 @@ This folder finds them.
   contains `operator`/`controller`/`manager`, or whose container args look
   like controller-runtime (`--leader-elect`, `--metrics-bind`,
   `--health-probe`).
+- **Platform exclusion**: OpenShift's own operators (ingress, monitoring,
+  marketplace, …) are managed by the Cluster Version Operator, not OLM, so
+  they'd otherwise pass the "no CSV ownership" test. Workloads in
+  `openshift-*`/`kube-*` namespaces, or carrying an
+  `include.release.openshift.io/*` annotation (the CVO's ownership marker),
+  are skipped and counted in the summary. Set `INCLUDE_PLATFORM=1` to
+  include them.
 - **Install-method guess**: Helm labels/annotations
   (`app.kubernetes.io/managed-by: Helm`, `meta.helm.sh/release-name`), Flux
   kustomize labels, and Argo CD instance labels.
@@ -72,6 +79,7 @@ This folder finds them.
 ./find-unmanaged-operators.sh                # CSV report to stdout, summary to stderr
 ./find-unmanaged-operators.sh > report.csv   # capture just the CSV
 DEBUG=1 ./find-unmanaged-operators.sh        # also print the intermediate workdir
+INCLUDE_PLATFORM=1 ./find-unmanaged-operators.sh  # include openshift-*/kube-* platform workloads
 ```
 
 ### Output columns (stdout CSV)
@@ -86,6 +94,10 @@ DEBUG=1 ./find-unmanaged-operators.sh        # also print the intermediate workd
 | `suspected_crds` | Semicolon-separated CRDs the workload's RBAC suggests it manages |
 
 ## Caveats
+
+- Anything you install yourself into an `openshift-*` or `kube-*` namespace
+  is treated as platform and skipped by default — rerun with
+  `INCLUDE_PLATFORM=1` if you deploy your own workloads there.
 
 - The workload match is heuristic: a controller with an unusual name and no
   controller-runtime-style args can be missed, and a non-operator workload
