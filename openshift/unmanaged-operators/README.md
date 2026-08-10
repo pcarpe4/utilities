@@ -31,6 +31,12 @@ This folder finds them.
   owned by installed CSVs; built-in platform groups (`*.openshift.io`,
   `*.k8s.io`, etc.) are filtered out. What remains are CRDs that arrived
   outside OLM.
+- **OLM group association**: an OLM-installed operator often creates extra
+  CRDs in its own API group at runtime (e.g. the NetApp Trident operator's
+  CSV owns only `tridentorchestrators.trident.netapp.io`, then installs
+  `tridentbackends.trident.netapp.io` etc. itself). Any CRD whose group —
+  or parent domain — matches a CSV-owned CRD's group is therefore treated
+  as OLM-associated and excluded (counted in the summary).
 - **Workload heuristic**: Deployments/StatefulSets not owned by a CSV (no
   `ClusterServiceVersion` ownerReference, no `olm.owner` label) whose name
   contains `operator`/`controller`/`manager`, or whose container args look
@@ -42,6 +48,12 @@ This folder finds them.
 - **CRD attribution**: the workload's ServiceAccount RBAC is walked
   (RoleBindings/ClusterRoleBindings → Roles/ClusterRoles) to find which
   non-OLM CRD API groups it has permissions on.
+- **Operand exclusion**: workloads that are really *children* of an
+  OLM-managed operator are skipped and listed separately in the summary.
+  A workload is treated as an operand when it is owner-referenced by a
+  custom resource in an OLM-associated group, or when every custom
+  (dotted, non-platform) API group in its RBAC is OLM-associated — e.g.
+  the `trident-controller` Deployment created by the Trident operator.
 - **Subscription cross-check**: CSVs (excluding `olm.copiedFrom` copies) are
   matched against every Subscription's `installedCSV`/`currentCSV`; CSVs
   with no match were not installed via OperatorHub.
@@ -82,3 +94,9 @@ DEBUG=1 ./find-unmanaged-operators.sh        # also print the intermediate workd
 - RBAC-based CRD attribution requires the operator to use a dedicated
   ServiceAccount; operators running as `default` with broad cluster roles
   will show inflated or empty `suspected_crds`.
+- Operand exclusion errs toward reporting: a workload with wildcard RBAC
+  (`*` apiGroups) or only core-group permissions is never excluded, so an
+  OLM operator's operand with unusually broad RBAC can still show up.
+  Conversely, a truly manual deployment that only touches another OLM
+  operator's CRDs (no API group of its own) would be skipped — check the
+  "skipped: operands" list in the summary if something seems missing.

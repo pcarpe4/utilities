@@ -41,11 +41,41 @@ jq -r '.items[].spec.customresourcedefinitions.owned[]?.name' "$WORK/csvs.json" 
 oc get crd -o json > "$WORK/crds.json"
 jq -r '.items[].metadata.name' "$WORK/crds.json" | sort -u > "$WORK/all-crds.txt"
 
+# API groups in which OLM CSVs own CRDs. An OLM-installed operator often
+# creates sibling CRDs in its own group at runtime (e.g. the Trident
+# operator's CSV owns tridentorchestrators.trident.netapp.io, and the
+# operator then installs tridentbackends.trident.netapp.io etc. itself),
+# so every CRD in such a group counts as OLM-associated even when no CSV
+# owns it directly.
+sed 's/^[^.]*\.//' "$WORK/olm-crds.txt" | sort -u > "$WORK/olm-groups.txt"
+
+# group_is_olm <api-group>: true if the group (or a parent domain of it)
+# has OLM-owned CRDs.
+group_is_olm() {
+  local grp="$1" og
+  while read -r og; do
+    [[ -z "$og" ]] && continue
+    [[ "$grp" == "$og" || "$grp" == *".$og" ]] && return 0
+  done < "$WORK/olm-groups.txt"
+  return 1
+}
+
 # CRDs not owned by OLM, with platform/built-in groups filtered out.
 comm -23 "$WORK/all-crds.txt" "$WORK/olm-crds.txt" \
   | grep -Ev '\.(k8s\.io|openshift\.io|cncf\.io|tekton\.dev|knative\.dev)$' \
   | grep -Ev '\.(config|operator|machine|machineconfiguration|network|console|samples|imageregistry|authorization|security|quota|template|route|build|apps|project|user|oauth|monitoring|whereabouts|metal3)\.openshift\.io$' \
-  > "$WORK/nonolm-crds.txt" || true
+  > "$WORK/nonolm-crds-raw.txt" || true
+
+# Split out CRDs whose group is OLM-associated (siblings of CSV-owned CRDs).
+: > "$WORK/nonolm-crds.txt"; : > "$WORK/olm-sibling-crds.txt"
+while read -r crd; do
+  [[ -z "$crd" ]] && continue
+  if group_is_olm "${crd#*.}"; then
+    echo "$crd" >> "$WORK/olm-sibling-crds.txt"
+  else
+    echo "$crd" >> "$WORK/nonolm-crds.txt"
+  fi
+done < "$WORK/nonolm-crds-raw.txt"
 
 ############################################
 # 2. CSVs with no Subscription
@@ -96,6 +126,7 @@ jq -r '
 # 4. For each candidate, gather install metadata + suspected CRDs it manages
 ############################################
 echo "namespace,workload,kind,install_method,helm_release,suspected_crds"
+: > "$WORK/olm-operands.tsv"
 
 while IFS=$'\t' read -r ns kind name; do
   [[ -z "$ns" ]] && continue
@@ -103,6 +134,20 @@ while IFS=$'\t' read -r ns kind name; do
   obj_json=$(jq -c --arg ns "$ns" --arg k "$kind" --arg n "$name" '
     .items[] | select(.metadata.namespace==$ns and .kind==$k and .metadata.name==$n)
   ' "$WORK/workloads.json")
+
+  # Operand check 1: owned by a custom resource whose API group is
+  # OLM-associated (e.g. a Deployment created by an OLM operator's CR).
+  operand=0
+  owner_groups=$(jq -r '.metadata.ownerReferences[]?.apiVersion // empty' <<<"$obj_json" \
+    | awk -F/ 'NF>1 && $1 ~ /\./ { print $1 }' | sort -u)
+  while read -r g; do
+    [[ -z "$g" ]] && continue
+    group_is_olm "$g" && { operand=1; break; }
+  done <<<"$owner_groups"
+  if [[ "$operand" == 1 ]]; then
+    printf '%s\t%s\t%s\towner-ref\n' "$ns" "$kind" "$name" >> "$WORK/olm-operands.tsv"
+    continue
+  fi
 
   managed_by=$(jq -r '.metadata.labels["app.kubernetes.io/managed-by"] // ""' <<<"$obj_json")
   helm_rel=$(jq -r '.metadata.annotations["meta.helm.sh/release-name"] // ""' <<<"$obj_json")
@@ -136,6 +181,25 @@ while IFS=$'\t' read -r ns kind name; do
     | sort -u
   )
 
+  # Operand check 2: the workload's custom API groups (dotted, non-platform)
+  # are all OLM-associated — it only operates resources belonging to an
+  # OLM-installed operator (e.g. trident-controller deployed by the Trident
+  # operator, whose RBAC covers only trident.netapp.io).
+  custom_groups=$(grep -E '\.' <<<"$groups_from_rbac" \
+    | grep -Ev '(^|\.)(k8s\.io|openshift\.io|cncf\.io|tekton\.dev|knative\.dev|coreos\.com)$' \
+    | grep -v '^\*$' || true)
+  if [[ -n "$custom_groups" ]]; then
+    all_olm=1
+    while read -r g; do
+      [[ -z "$g" ]] && continue
+      group_is_olm "$g" || { all_olm=0; break; }
+    done <<<"$custom_groups"
+    if [[ "$all_olm" == 1 ]]; then
+      printf '%s\t%s\t%s\trbac-groups\n' "$ns" "$kind" "$name" >> "$WORK/olm-operands.tsv"
+      continue
+    fi
+  fi
+
   suspected=$(
     if [[ -s "$WORK/nonolm-crds.txt" && -n "$groups_from_rbac" ]]; then
       while read -r g; do
@@ -155,8 +219,17 @@ done < "$WORK/candidates.tsv"
 {
   echo ""
   echo "== summary =="
-  echo "Non-OLM CRDs detected: $(wc -l < "$WORK/nonolm-crds.txt")"
-  echo "Candidate workloads:   $(wc -l < "$WORK/candidates.tsv")"
+  echo "Non-OLM CRDs detected:               $(wc -l < "$WORK/nonolm-crds.txt")"
+  echo "CRDs in OLM operator groups (skipped): $(wc -l < "$WORK/olm-sibling-crds.txt")"
+  echo "Candidate workloads:                 $(wc -l < "$WORK/candidates.tsv")"
+  if [[ -s "$WORK/olm-operands.tsv" ]]; then
+    echo ""
+    echo "== skipped: operands of OLM-managed operators =="
+    printf '%-40s %-12s %-40s %s\n' "NAMESPACE" "KIND" "WORKLOAD" "MATCHED_BY"
+    while IFS=$'\t' read -r ns kind name why; do
+      printf '%-40s %-12s %-40s %s\n' "$ns" "$kind" "$name" "$why"
+    done < "$WORK/olm-operands.tsv"
+  fi
   if [[ -s "$WORK/csvs-without-subscription.tsv" ]]; then
     echo ""
     echo "== CSVs without a Subscription (OLM-managed, but NOT installed via OperatorHub) =="
